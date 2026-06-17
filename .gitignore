@@ -1,0 +1,6 @@
+# Derived index (rebuildable from the official API)
+apa_service/index/
+__pycache__/
+*.pyc
+.venv/
+*.log

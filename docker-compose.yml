@@ -1,0 +1,12 @@
+services:
+  aipa:
+    build: .
+    container_name: aipa
+    ports:
+      - "8090:8090"
+    environment:
+      APA_DB_PATH: /data/aipa.db
+      # APA_OPENDATA_MIN_INTERVAL: "0.2"   # gentle rate-limit toward the EP API
+    volumes:
+      - ./data:/data          # the derived SQLite store (rebuildable)
+    restart: unless-stopped
