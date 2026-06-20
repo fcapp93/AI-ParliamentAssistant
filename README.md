@@ -52,7 +52,9 @@ drop it next to OpenWebUI, a Claude tool, or any agent runtime and call it over 
 | `GET /meps/search?q=` | resolve a name → `mep_id` |
 | `GET /mep/{id}` | MEP profile |
 | `GET /mep/{id}/behaviour` | participation, position mix, **group loyalty** |
-| `GET /mep/{id}/work` | committees, subjects, **rapporteur/shadow roles**, notable votes, recent speeches |
+| `GET /mep/{id}/alignment` | **cross-group alignment**: % of the MEP's votes matching each group's majority (MEP excluded from every majority) |
+| `GET /mep/{id}/work` | committees, subjects (EuroVoc), **rapporteur/shadow roles**, notable votes, recent speeches |
+| `GET /mep/{id}/intel` | consolidated **intel sheet**: identity, loyalty, own/closest/most-opposed group, files led, distinctive debate topics |
 | `GET /speeches/search` / `GET /mep/{id}/speeches` | plenary speeches (verbatim text, FTS) |
 | `GET /procedures/search?q=&type=&stage=` | legislative files |
 | `GET /procedure?ref=2024/1689(COD)` | dossier detail: events, documents, rapporteurs |
@@ -70,6 +72,10 @@ pip install -r requirements.txt
 python -m apa_service.ingest_opendata --rebuild            # MEPs + votes
 python -m apa_service.ingest_opendata --speeches-only --since 2024-07-16
 python -m apa_service.ingest_opendata --procedures-only --since 2024-07-16   # legislative Observatory
+
+# Optional: load EuroVoc labels so granular vote subjects become human-readable
+# (one-time, idempotent; needs network to the EU Publications Office SPARQL).
+python -m apa_service.load_eurovoc
 
 # Serve
 uvicorn apa_service.app:app --host 0.0.0.0 --port 8090

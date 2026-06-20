@@ -100,9 +100,26 @@ def health():
                 "SELECT COUNT(*) FROM speeches WHERE length(coalesce(text, '')) > 0"
             ).fetchone()[0]
         last = conn.execute("SELECT value FROM ingest_state WHERE key='last_ingest'").fetchone()
+        # Most-recent record per dataset — the real "how fresh is the data" signal.
+        latest: dict = {}
+        for key, sql in (
+            ("speeches", "SELECT MAX(date) FROM speeches"),
+            ("votes", "SELECT MAX(date) FROM votes"),
+            ("procedures", "SELECT MAX(last_seen_at) FROM procedures"),
+        ):
+            try:
+                latest[key] = conn.execute(sql).fetchone()[0]
+            except Exception:
+                latest[key] = None
     finally:
         conn.close()
-    return {"ok": True, "service": "apa_mode", "counts": counts, "last_ingest": last[0] if last else None}
+    return {
+        "ok": True,
+        "service": "apa_mode",
+        "counts": counts,
+        "latest": latest,
+        "last_ingest": last[0] if last else None,
+    }
 
 
 @app.get("/sync-runs")
@@ -228,6 +245,7 @@ def search_meps(
             {
                 "mep_id": r["id"],
                 "citation": r["citation"],
+                "official_url": _mep_url(r["id"]),
                 "full_name": r["full_name"],
                 "country": r["country"],
                 "group_label": r["group_label"],
@@ -332,6 +350,7 @@ def get_mep(mep_id: str):
         out = {
             "mep_id": row["id"],
             "citation": row["citation"],
+            "official_url": _mep_url(row["id"]),
             "full_name": row["full_name"],
             "country": row["country"],
             "group_label": row["group_label"],
@@ -431,6 +450,108 @@ def mep_behaviour(
     }
 
 
+# Cross-group alignment thresholds (see DEV_NOTE_charts_formulas.md §2 "Group landscape").
+_ALIGN_MIN_GROUP_VOTERS = 5     # a group needs this many voters on a vote to have a "line"
+_ALIGN_MIN_MAJORITY = 0.5       # ...and an absolute majority for one position to count
+_ALIGN_MIN_COMPARABLE = 12      # report a group only with at least this many comparable votes
+
+
+@app.get("/mep/{mep_id}/alignment")
+def mep_alignment(
+    mep_id: str,
+    date_from: str | None = Query(None),
+    date_to: str | None = Query(None),
+    min_comparable: int = Query(_ALIGN_MIN_COMPARABLE, ge=1, le=300),
+):
+    """How often the MEP votes the same as EACH political group's majority — the
+    cross-group view behind 'how much does X vote with S&D / EPP / the Greens'.
+
+    For every group and every vote the MEP cast, the group's majority position is
+    computed over its members on that vote; the target MEP is ALWAYS excluded, so
+    own-group alignment is never self-reinforced (matches the §2 formula where the
+    group majority is taken without the MEP). alignment_pct = aligned / comparable.
+    """
+    conn = _conn()
+    try:
+        mep = conn.execute(
+            "SELECT id, full_name, group_label FROM meps WHERE id=?", (str(mep_id),)
+        ).fetchone()
+        date_clause, dparams = "", []
+        if date_from:
+            date_clause += " AND v.date >= ?"; dparams.append(date_from)
+        if date_to:
+            date_clause += " AND v.date <= ?"; dparams.append(date_to)
+        own = mep["group_label"] if mep else None
+        sql = f"""
+            WITH mv AS (
+                SELECT r.vote_id, r.position
+                FROM vote_rows r JOIN votes v ON v.id=r.vote_id
+                WHERE r.mep_id=? AND r.position IN ('FOR','AGAINST','ABSTENTION') {date_clause}
+            ),
+            gc AS (
+                SELECT vr.vote_id, m2.group_label AS grp, vr.position, COUNT(*) c
+                FROM vote_rows vr
+                JOIN meps m2 ON m2.id = vr.mep_id
+                JOIN mv ON mv.vote_id = vr.vote_id
+                WHERE vr.mep_id <> ?
+                  AND m2.group_label IS NOT NULL AND m2.group_label <> ''
+                  AND vr.position IN ('FOR','AGAINST','ABSTENTION')
+                GROUP BY vr.vote_id, m2.group_label, vr.position
+            ),
+            tot AS (
+                SELECT vote_id, grp, SUM(c) total FROM gc GROUP BY vote_id, grp
+            ),
+            maj AS (
+                SELECT gc.vote_id, gc.grp, gc.position AS maj_position, gc.c AS maj_c, tot.total,
+                       ROW_NUMBER() OVER (PARTITION BY gc.vote_id, gc.grp ORDER BY gc.c DESC) rn
+                FROM gc JOIN tot ON tot.vote_id=gc.vote_id AND tot.grp=gc.grp
+            )
+            SELECT maj.grp AS group_label,
+                   SUM(CASE WHEN mv.position = maj.maj_position THEN 1 ELSE 0 END) AS aligned,
+                   COUNT(*) AS comparable
+            FROM mv JOIN maj ON maj.vote_id=mv.vote_id AND maj.rn=1
+            WHERE maj.total >= ? AND (CAST(maj.maj_c AS REAL)/maj.total) >= ?
+            GROUP BY maj.grp
+        """
+        rows = conn.execute(
+            sql,
+            [str(mep_id), str(mep_id), *dparams, _ALIGN_MIN_GROUP_VOTERS, _ALIGN_MIN_MAJORITY],
+        ).fetchall()
+    finally:
+        conn.close()
+
+    groups = []
+    for r in rows:
+        comp = r["comparable"] or 0
+        if comp < min_comparable:
+            continue
+        al = r["aligned"] or 0
+        groups.append({
+            "group_label": r["group_label"],
+            "comparable_votes": comp,
+            "aligned": al,
+            "alignment_pct": round(al / comp * 100, 1),
+            "is_own_group": bool(own and r["group_label"] == own),
+        })
+    groups.sort(key=lambda g: g["alignment_pct"], reverse=True)
+    return {
+        "mep_id": str(mep_id),
+        "full_name": mep["full_name"] if mep else None,
+        "group_label": own,
+        "window": {"date_from": date_from, "date_to": date_to},
+        "method": {
+            "min_group_voters": _ALIGN_MIN_GROUP_VOTERS,
+            "min_majority_ratio": _ALIGN_MIN_MAJORITY,
+            "min_comparable": min_comparable,
+            "note": (
+                "alignment_pct = share of the MEP's cast (FOR/AGAINST/ABSTENTION) votes equal to "
+                "that group's majority position; the MEP is excluded from every group's majority."
+            ),
+        },
+        "groups": groups,
+    }
+
+
 def _uri_tail(value) -> str:
     """Last path/fragment segment of a JSON-LD URI / ref, e.g. .../RAPPORTEUR or person/123 -> 123."""
     s = str(value or "")
@@ -446,6 +567,15 @@ def _has_table(conn, name: str) -> bool:
 def _proc_citation(reference: str) -> str:
     pid = str(reference or "").replace("/", "-").replace("(", "-").replace(")", "")
     return f"data.europarl.europa.eu/procedures/{pid}#procedure:{reference}"
+
+
+# Official human-facing EP pages (clickable; verified to resolve).
+def _mep_url(mep_id) -> str:
+    return f"https://www.europarl.europa.eu/meps/en/{mep_id}"
+
+
+def _oeil_url(reference: str) -> str:
+    return f"https://oeil.secure.europarl.europa.eu/oeil/en/procedure-file?reference={reference}"
 
 
 def _labels_from_json(raw, keys=None) -> list[str]:
@@ -479,6 +609,74 @@ def _labels_from_json(raw, keys=None) -> list[str]:
     return out
 
 
+# Readable labels for the EP/EuroVoc subject-domain codes carried in topics_json
+# (the API gives URIs; ingest keeps only the tail code). Only high-confidence
+# mappings are listed — unknown codes fall back to the raw code, never a guess.
+_SUBJECT_LABELS = {
+    "PESC": "Foreign & security policy",
+    "BUDG": "EU budget",
+    "EXT": "External relations",
+    "MARI": "Maritime affairs",
+    "PECH": "Fisheries",
+    "ENV": "Environment",
+    "FIN": "Economic & financial affairs",
+    "UEM": "Economic & monetary union",
+    "BCE": "European Central Bank",
+    "BEI": "European Investment Bank",
+    "INST": "Institutional affairs",
+    "ADH": "EU enlargement",
+    "TECN": "Science & technology",
+    "RDT": "Research & innovation",
+    "INDU": "Industry",
+    "EMPL": "Employment",
+    "SOCI": "Social affairs",
+    "SANT": "Public health",
+    "SANI": "Public health",
+    "ENER": "Energy",
+    "AGRI": "Agriculture",
+    "FEADER": "Rural development (EAFRD)",
+    "SILV": "Forestry",
+    "PHYT": "Plant health",
+    "VETE": "Veterinary & animal health",
+    "TRAN": "Transport",
+    "TELE": "Telecommunications",
+    "INFO": "Information & communication",
+    "FISC": "Taxation",
+    "TVA": "VAT",
+    "CONC": "Competition",
+    "SERV": "Services",
+    "IMMI": "Immigration & asylum",
+    "HUMA": "Humanitarian aid",
+    "COOP": "Development cooperation",
+    "CDEV": "Development cooperation",
+    "CIT": "EU citizenship",
+    "CULT": "Culture",
+    "TOUR": "Tourism",
+    "SPOR": "Sport",
+    "DDLH": "Human rights",
+    "FSE": "European Social Fund",
+    "DECH": "Waste",
+    "POLL": "Pollution",
+    "TABA": "Tobacco",
+    "VIN": "Wine sector",
+    "SECU": "Security",
+    "NUCL": "Nuclear energy",
+    "AELE": "EFTA / EEA",
+    "ACP": "ACP countries",
+    "COES": "Economic & social cohesion",
+    "CHDF": "Fundamental rights (Charter)",
+    "ELSJ": "Area of freedom, security & justice",
+    "DROIT": "Law",
+    "PCOM": "Common commercial policy",
+    "MARC": "Internal market",
+}
+
+
+def _subject_label(code) -> str:
+    c = str(code or "").strip()
+    return _SUBJECT_LABELS.get(c.upper(), c)
+
+
 @app.get("/mep/{mep_id}/work")
 def mep_work(
     mep_id: str,
@@ -508,13 +706,20 @@ def mep_work(
 
         committees: Counter = Counter()
         subjects: Counter = Counter()
+        eurovoc: Counter = Counter()
         notable: list[dict] = []
         for r in rows:
             for c in _labels_from_json(r["committees_json"]):
                 if c.upper() not in _GROUP_CODES:   # keep real committees, drop group codes
                     committees[c] += 1
-            for s in _labels_from_json(r["topics_json"], keys=("subjects",)):  # skip opaque eurovoc ids
+            for s in _labels_from_json(r["topics_json"], keys=("subjects",)):  # coarse policy areas
                 subjects[s] += 1
+            try:
+                tj = json.loads(r["topics_json"] or "{}")
+                for ev in (tj.get("eurovoc") or []) if isinstance(tj, dict) else []:
+                    eurovoc[str(ev)] += 1
+            except Exception:
+                pass
             if len(notable) < limit:
                 try:
                     oeil = json.loads(r["oeil_json"] or "{}")
@@ -532,6 +737,20 @@ def mep_work(
             for s in conn.execute(
                 "SELECT id, date, title, citation FROM speeches WHERE mep_id=? ORDER BY date DESC, id DESC LIMIT ?",
                 (str(mep_id), limit),
+            )
+        ]
+        # Distinctive: the DISTINCT debate topics this MEP chose to speak in. Unlike
+        # vote subjects (shared by the whole house), these single out the member.
+        speech_topics = [
+            {"title": s["title"], "date": s["date"], "count": s["c"], "citation": s["citation"]}
+            for s in conn.execute(
+                """SELECT title, MAX(date) date, COUNT(*) c, MAX(citation) citation
+                   FROM speeches
+                   WHERE mep_id=? AND title IS NOT NULL AND TRIM(title) <> ''
+                   GROUP BY title
+                   ORDER BY MAX(date) DESC, c DESC
+                   LIMIT ?""",
+                (str(mep_id), limit + 6),
             )
         ]
         total_votes = conn.execute("SELECT COUNT(*) FROM vote_rows WHERE mep_id=?", (str(mep_id),)).fetchone()[0]
@@ -562,8 +781,31 @@ def mep_work(
                         "reference": pr["reference"], "title": pr["title"],
                         "process_type": pr["process_type"], "roles": sorted(roles),
                         "citation": _proc_citation(pr["reference"]),
+                        "official_url": _oeil_url(pr["reference"]),
                     })
             procedure_roles = procedure_roles[: limit * 2]
+
+        # Granular EuroVoc topics → human labels (only if the thesaurus is loaded;
+        # see load_eurovoc.py). Empty list otherwise — never a guess.
+        eurovoc_subjects: list[dict] = []
+        if eurovoc and _has_table(conn, "eurovoc_terms"):
+            top = eurovoc.most_common(40)
+            ids = [cid for cid, _ in top]
+            placeholders = ",".join("?" * len(ids))
+            labels = {
+                row["concept_id"]: row["label"]
+                for row in conn.execute(
+                    f"SELECT concept_id, label FROM eurovoc_terms "
+                    f"WHERE lang='en' AND concept_id IN ({placeholders})",
+                    ids,
+                )
+            }
+            for cid, c in top:
+                lab = labels.get(cid)
+                if lab:
+                    eurovoc_subjects.append({"name": lab, "concept_id": cid, "count": c})
+                if len(eurovoc_subjects) >= 12:
+                    break
     finally:
         conn.close()
 
@@ -573,11 +815,17 @@ def mep_work(
         "group_label": mep["group_label"],
         "country": mep["country"],
         "citation": mep["citation"],
+        "official_url": _mep_url(mep["id"]),
         "committees": [{"name": n, "count": c} for n, c in committees.most_common(12)],
-        "subjects": [{"name": n, "count": c} for n, c in subjects.most_common(15)],
+        "subjects": [
+            {"name": _subject_label(n), "code": n, "count": c}
+            for n, c in subjects.most_common(15)
+        ],
+        "eurovoc_subjects": eurovoc_subjects,
         "procedure_roles": procedure_roles,
         "notable_votes": notable,
         "recent_speeches": recent_speeches,
+        "speech_topics": speech_topics,
         "counts": {
             "votes_recorded": total_votes,
             "speeches": total_speeches,
@@ -588,6 +836,68 @@ def mep_work(
             "Work profile from official EP Open Data: committees/subjects come from the "
             "legislative enrichment of this MEP's roll-call votes; speeches are participation "
             "evidence. Empty committees/subjects mean enrichment has not yet covered these votes."
+        ),
+    }
+
+
+@app.get("/mep/{mep_id}/intel")
+def mep_intel(mep_id: str):
+    """On-demand, deterministic 'intel sheet' for one MEP: identity + participation
+    and group loyalty + cross-group alignment (own / closest other / most opposed) +
+    the legislative files they lead (rapporteur/shadow) + top subjects + recent
+    activity. A consolidated read over the live store — always fresh, never
+    interpretive. Reuses the behaviour/alignment/work logic (no duplication)."""
+    conn = _conn()
+    try:
+        mep = conn.execute("SELECT * FROM meps WHERE id=?", (str(mep_id),)).fetchone()
+        if not mep:
+            raise HTTPException(404, "MEP not found")
+        national_party = mep["national_group"]
+    finally:
+        conn.close()
+
+    # Reuse the existing computations (explicit args bypass the Query() defaults).
+    behaviour = mep_behaviour(str(mep_id), date_from=None, date_to=None)
+    alignment = mep_alignment(str(mep_id), date_from=None, date_to=None, min_comparable=_ALIGN_MIN_COMPARABLE)
+    work = mep_work(str(mep_id), limit=8, max_votes=600)
+
+    groups = alignment.get("groups") or []
+    own = next((g for g in groups if g.get("is_own_group")), None)
+    others = [g for g in groups if not g.get("is_own_group")]  # already sorted desc by pct
+    closest = others[0] if others else None
+    most_opposed = others[-1] if others else None
+
+    return {
+        "mep_id": str(mep_id),
+        "full_name": mep["full_name"],
+        "country": mep["country"],
+        "group_label": mep["group_label"],
+        "national_party": national_party,
+        "official_url": _mep_url(str(mep_id)),
+        "citation": mep["citation"],
+        "summary": {
+            "participation_rate": behaviour.get("participation_rate"),
+            "group_loyalty": behaviour.get("group_loyalty"),
+            "votes_recorded": behaviour.get("votes_recorded"),
+            "votes_cast": behaviour.get("votes_cast"),
+            "position_breakdown": behaviour.get("position_breakdown"),
+        },
+        "alignment": {
+            "own_group": own,
+            "closest_other_group": closest,
+            "most_opposed_group": most_opposed,
+            "all_groups": groups,
+        },
+        "files_led": work.get("procedure_roles") or [],   # rapporteur / shadow files
+        "committees": work.get("committees") or [],
+        "speech_topics": work.get("speech_topics") or [],   # distinctive: what they speak on
+        "top_subjects": work.get("eurovoc_subjects") or work.get("subjects") or [],
+        "recent_speeches": work.get("recent_speeches") or [],
+        "notable_votes": (work.get("notable_votes") or [])[:5],
+        "note": (
+            "Deterministic profile from official EP Open Data; not an interpretation. "
+            "Alignment = share of this MEP's cast votes matching each group's majority "
+            "(MEP excluded from every majority)."
         ),
     }
 
@@ -617,6 +927,7 @@ def _parse_rapporteurs(conn, participation_raw) -> list[dict]:
             "full_name": name["full_name"] if name else None,
             "roles": sorted(roles),
             "citation": f"data.europarl.europa.eu/meps/{mid}#mep",
+            "official_url": _mep_url(mid),
         })
     # rapporteurs/shadows first
     out.sort(key=lambda r: (0 if any("RAPPORTEUR" in x for x in r["roles"]) else 1, r["mep_id"]))
@@ -742,6 +1053,7 @@ def get_procedure(ref: str = Query(..., description="Procedure reference 2024/02
             "title": row["title"], "process_type": row["process_type"],
             "current_stage": row["current_stage"], "n_events": row["n_events"],
             "citation": row["citation"] or _proc_citation(row["reference"]),
+            "official_url": _oeil_url(row["reference"]),
             "events": [
                 {"date": e["date"], "type": e["activity_type"], "stage": e["stage"]}
                 for e in conn.execute(
@@ -787,7 +1099,8 @@ def procedure_tree(ref: str = Query(..., description="Procedure reference or pro
     return {
         "root": {"type": "procedure", "reference": row["reference"], "label": row["title"],
                  "process_type": row["process_type"], "current_stage": row["current_stage"],
-                 "citation": row["citation"] or _proc_citation(row["reference"])},
+                 "citation": row["citation"] or _proc_citation(row["reference"]),
+                 "official_url": _oeil_url(row["reference"])},
         "branches": {"rapporteurs": rapporteurs, "documents": documents,
                      "votes": votes, "speeches": speeches, "timeline": timeline},
         "indicators": {"rapporteurs": len(rapporteurs), "documents": len(documents),
@@ -795,4 +1108,76 @@ def procedure_tree(ref: str = Query(..., description="Procedure reference or pro
         "note": "Fully linked from official EP Open Data: votes via the document id "
                 "(vote.document_id == a procedure document), speeches via the shared agenda item "
                 "(debate date + item number). Speeches require a re-ingest with agenda_item populated.",
+    }
+
+
+@app.get("/topic/tree")
+def topic_tree(
+    q: str = Query(..., description="Topic, e.g. 'artificial intelligence', 'Ukraine', 'biofuels'."),
+    limit: int = Query(8, ge=1, le=30),
+):
+    """Topic view aggregated from official Open Data by text relevance: the
+    legislative files, votes and speeches that match the topic, plus the MEPs most
+    involved (rapporteur roles + speech participation). Everything is citeable."""
+    conn = _conn()
+    try:
+        fts = _fts_query(q)
+        procedures: list[dict] = []
+        votes: list[dict] = []
+        speeches: list[dict] = []
+        mep_score: Counter = Counter()
+
+        if fts and _has_table(conn, "procedures_fts"):
+            for p in conn.execute(
+                "SELECT p.reference, p.title, p.process_type, p.current_stage, p.participation "
+                "FROM procedures p JOIN procedures_fts f ON f.reference = p.reference "
+                "WHERE procedures_fts MATCH ? LIMIT ?", (fts, limit),
+            ):
+                procedures.append({
+                    "reference": p["reference"], "title": p["title"],
+                    "process_type": p["process_type"], "current_stage": p["current_stage"],
+                    "citation": _proc_citation(p["reference"]), "official_url": _oeil_url(p["reference"]),
+                })
+                for r in _parse_rapporteurs(conn, p["participation"]):
+                    mep_score[r["mep_id"]] += 2
+
+        if fts:
+            for v in conn.execute(
+                "SELECT v.id, v.date, v.title, v.result, v.citation FROM votes v "
+                "JOIN votes_fts f ON f.vote_id = v.id WHERE votes_fts MATCH ? "
+                "ORDER BY v.date DESC LIMIT ?", (fts, limit),
+            ):
+                votes.append({"vote_id": v["id"], "date": v["date"], "title": v["title"],
+                              "result": v["result"], "citation": v["citation"]})
+
+        if fts and _has_table(conn, "speeches_fts"):
+            for s in conn.execute(
+                "SELECT s.id, s.date, s.mep_id, s.title, s.citation FROM speeches s "
+                "JOIN speeches_fts f ON f.speech_id = s.id WHERE speeches_fts MATCH ? "
+                "ORDER BY s.date DESC LIMIT ?", (fts, limit),
+            ):
+                speeches.append({"speech_id": s["id"], "date": s["date"], "mep_id": s["mep_id"],
+                                 "title": s["title"], "citation": s["citation"]})
+                if s["mep_id"]:
+                    mep_score[s["mep_id"]] += 1
+
+        meps: list[dict] = []
+        for mid, score in mep_score.most_common(limit):
+            nm = conn.execute("SELECT full_name, group_label, country FROM meps WHERE id=?", (mid,)).fetchone()
+            meps.append({
+                "mep_id": mid, "full_name": nm["full_name"] if nm else None,
+                "group_label": nm["group_label"] if nm else None,
+                "country": nm["country"] if nm else None,
+                "score": score, "official_url": _mep_url(mid),
+                "citation": f"data.europarl.europa.eu/meps/{mid}#mep",
+            })
+    finally:
+        conn.close()
+    return {
+        "root": {"type": "topic", "label": q},
+        "branches": {"procedures": procedures, "votes": votes, "speeches": speeches, "meps": meps},
+        "indicators": {"procedures": len(procedures), "votes": len(votes),
+                       "speeches": len(speeches), "meps": len(meps)},
+        "note": "Topic aggregation by official-data text relevance (FTS). MEPs ranked by rapporteur "
+                "roles on matched files (+2) and speech participation on matched debates (+1).",
     }

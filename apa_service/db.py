@@ -1,9 +1,9 @@
-"""AIPA — SQLite store for official European Parliament Open Data.
+"""AIPA — SQLite store for the European Parliament Open Data corpus.
 
-A standalone, rebuildable structured store (MEPs, roll-call votes, speeches,
-legislative procedures) sourced only from data.europarl.europa.eu. Search and
-behaviour analysis are two views over the same store; it depends on nothing
-external. The SQLite DB is a disposable derived index, rebuilt from the API.
+A standalone, rebuildable structured store sourced only from the official EP
+Open Data API (MEPs, roll-call votes, plenary speeches, legislative procedures).
+Search and behaviour analysis are two views over the same store; it depends on
+nothing external. The SQLite DB is a disposable derived index, rebuilt from the API.
 """
 from __future__ import annotations
 
@@ -176,6 +176,16 @@ CREATE TABLE IF NOT EXISTS apa_sync_runs (
     error         TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_sync_runs_started ON apa_sync_runs(started_at DESC);
+
+-- EuroVoc thesaurus labels (concept_id -> human label), loaded once via
+-- load_eurovoc.py. Reference data: survives --rebuild (expensive to re-fetch).
+CREATE TABLE IF NOT EXISTS eurovoc_terms (
+    concept_id TEXT NOT NULL,
+    label      TEXT,
+    lang       TEXT DEFAULT 'en',
+    updated_at TEXT,
+    PRIMARY KEY (concept_id, lang)
+);
 """
 
 DROP_FOR_REBUILD = [

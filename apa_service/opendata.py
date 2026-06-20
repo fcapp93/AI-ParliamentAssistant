@@ -1,4 +1,4 @@
-"""APA Mode — official European Parliament Open Data client.
+"""AIPA — official European Parliament Open Data client.
 
 Source of truth: https://data.europarl.europa.eu/api/v2  (official EP Open Data,
 machine-readable JSON-LD, no bot WAF). This is the ONLY external source for APA
@@ -27,7 +27,7 @@ OPENDATA_TIMEOUT = float(os.getenv("APA_OPENDATA_TIMEOUT", "30"))
 OPENDATA_TERM = os.getenv("APA_OPENDATA_TERM", "10")
 OPENDATA_MIN_INTERVAL = float(os.getenv("APA_OPENDATA_MIN_INTERVAL", "0.12"))
 LDJSON = "application/ld+json"
-_HEADERS = {"Accept": LDJSON, "User-Agent": "AIPA/1.0 (+local EP open-data retrieval)"}
+_HEADERS = {"Accept": LDJSON, "User-Agent": "AIPA/1.0 (+local EP retrieval)"}
 _RETRYABLE_STATUS = {403, 429, 500, 502, 503, 504}
 _SESSION = requests.Session()
 _SESSION.headers.update(_HEADERS)
