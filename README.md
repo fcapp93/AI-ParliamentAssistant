@@ -16,6 +16,17 @@ No tracking. No cloud. No scraping. **One official source, sovereign and local.*
 
 ---
 
+## License & data
+
+Code: MIT -> this has been thought of and created with the intent of making politics in the age of AI  more accountable. So please, share, reuse and suggest any moficiations. Alway happy to learn and make things better.
+
+Data: European Parliament Open Data, © European Union — see
+`data.europarl.europa.eu` terms. 
+This project is independent and not affiliated with the European Parliament.
+
+Built by **FrankHattings**.
+
+
 ## What it is
 
 A standalone **FastAPI + SQLite** service over the official EU Parliament Open
@@ -127,11 +138,3 @@ runtimes can import it as a tool directly from `/openapi.json`.
 - The EP API rate-limits heavy bursts (occasional `403`); the ingest skips and
   the next refresh fills the gaps (idempotent).
 
-## License & data
-
-Code: add your license of choice (MIT recommended).
-Data: European Parliament Open Data, © European Union — see
-`data.europarl.europa.eu` terms. This project is independent and not affiliated
-with the European Parliament.
-
-Built by **FrankHattings**.
